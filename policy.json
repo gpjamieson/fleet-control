@@ -4,5 +4,8 @@
   "block_search": false,
   "block_games": false,
   "block_social": true,
-  "extra_blocked_domains": []
+  "extra_blocked_domains": [
+    "youtubekids.com",
+    "youtube-nocookie.com"
+  ]
 }
