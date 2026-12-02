@@ -1,9 +1,9 @@
 {
-  "block_youtube": false,
+  "block_youtube": true,
   "block_ai": false,
   "block_search": false,
-  "block_games": false,
-  "block_social": false,
+  "block_games": true,
+  "block_social": true,
   "extra_blocked_domains": [
     "youtubekids.com",
     "youtube-nocookie.com"
