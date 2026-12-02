@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-FLEET_VERSION="v2.0"
+FLEET_VERSION="v2.1"
 HEADLESS_UPDATE=0
 if [ "${1:-}" = "--headless-update" ]; then
   HEADLESS_UPDATE=1
@@ -155,6 +155,7 @@ SCRIPT_URL = f"{BASE_URL}/ft.sh"
 OVERRIDE_FILE = "/run/fleet-policy-override"
 VERSION_FILE = "/etc/fleet-version"
 STAGED_FILE = "/run/fleet-ota-staged"
+STATE_FILE = "/run/fleet-ota-state"
 BOOT_TIME = time.time()
 
 CHROME_PATHS = [
@@ -217,6 +218,13 @@ def read_file_str(path, default=""):
     except Exception:
         return default
 
+def write_file_str(path, text):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.strip() + "\n")
+    except Exception:
+        pass
+
 def build_chrome_policy(cfg):
     blocked = set()
     for key, domains in CATEGORIES.items():
@@ -261,7 +269,7 @@ def write_policy_files(policy_dict):
 
 def fetch_remote_config():
     url = f"{POLICY_URL}?t={int(time.time())}"
-    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.0"})
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.1"})
     with urllib.request.urlopen(req, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         if isinstance(data, dict):
@@ -272,28 +280,42 @@ def check_ota_and_power(cfg):
     # 1. Timestamp-gated remote shutdown (valid for 5 minutes after trigger)
     shutdown_after = cfg.get("shutdown_after", 0)
     if isinstance(shutdown_after, (int, float)) and shutdown_after > BOOT_TIME:
-        if (time.time() - shutdown_after) < 300:
+        age = time.time() - shutdown_after
+        if age < 300:
+            write_file_str(STATE_FILE, f"SHUTDOWN IN PROGRESS ({int(300 - age)}s window)")
             subprocess.run(["/bin/systemctl", "poweroff"], check=False)
             return
 
     # 2. SHA-256 verified OTA script update
     target_ver = str(cfg.get("target_version", "")).strip()
     expected_sha = str(cfg.get("script_sha256", "")).strip().lower()
-    if not target_ver or len(expected_sha) != 64:
-        return
-
     current_ver = read_file_str(VERSION_FILE, "")
     staged_ver = read_file_str(STAGED_FILE, "")
-    if target_ver in (current_ver, staged_ver):
+
+    if not target_ver or len(expected_sha) != 64:
+        if staged_ver and staged_ver != current_ver:
+            write_file_str(STATE_FILE, f"UPDATE PENDING REBOOT ({staged_ver})")
+        else:
+            write_file_str(STATE_FILE, "idle")
         return
 
+    if target_ver == current_ver:
+        write_file_str(STATE_FILE, "up to date")
+        return
+
+    if target_ver == staged_ver:
+        write_file_str(STATE_FILE, f"UPDATE PENDING REBOOT ({target_ver})")
+        return
+
+    write_file_str(STATE_FILE, f"DOWNLOADING ({target_ver})...")
     url = f"{SCRIPT_URL}?t={int(time.time())}"
-    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.0"})
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.1"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         script_bytes = resp.read()
 
     actual_sha = hashlib.sha256(script_bytes).hexdigest().lower()
     if actual_sha != expected_sha:
+        write_file_str(STATE_FILE, f"SHA MISMATCH ({target_ver})")
         return
 
     tmp_script = "/tmp/ft-ota.sh"
@@ -301,10 +323,13 @@ def check_ota_and_power(cfg):
         f.write(script_bytes)
     os.chmod(tmp_script, 0o755)
 
+    write_file_str(STATE_FILE, f"UPDATE IN PROGRESS ({target_ver})...")
     res = subprocess.run(["/bin/bash", tmp_script, "--headless-update"], check=False)
     if res.returncode == 0:
-        with open(STAGED_FILE, "w", encoding="utf-8") as f:
-            f.write(target_ver + "\n")
+        write_file_str(STAGED_FILE, target_ver)
+        write_file_str(STATE_FILE, f"UPDATE PENDING REBOOT ({target_ver})")
+    else:
+        write_file_str(STATE_FILE, f"UPDATE FAILED ({target_ver}, rc={res.returncode})")
 
 def sync_once():
     mode = ""
@@ -519,8 +544,8 @@ write_openbox_rc_xml() {
     <!-- On-Demand Battery Status Popup (Ctrl + F6) -->
     <keybind key="C-F6"><action name="Execute"><command>bash -c 'CAP=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); STAT=$(cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -n1); xmessage -center -timeout 4 -buttons "" "Battery: ${CAP:-?}% (${STAT:-Unknown})"'</command></action></keybind>
 
-    <!-- Fleet Version & Diagnostics Popup (Ctrl + Alt + Shift + V) -->
-    <keybind key="C-A-S-v"><action name="Execute"><command>bash -c 'VER=$(cat /etc/fleet-version 2>/dev/null || echo unknown); STAGED=$(cat /run/fleet-ota-staged 2>/dev/null || echo none); IP=$(hostname -I | awk "{print \$1}"); CAP=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); xmessage -center -timeout 5 -buttons "" "Host: $(hostname) | Fleet: $VER (Staged: $STAGED) | IP: ${IP:-offline} | Bat: ${CAP:-?}%"'</command></action></keybind>
+    <!-- Fleet Version & Live OTA Diagnostics Popup (Ctrl + Alt + Shift + V) -->
+    <keybind key="C-A-S-v"><action name="Execute"><command>bash -c 'VER=$(cat /etc/fleet-version 2>/dev/null || echo unknown); OTA=$(cat /run/fleet-ota-state 2>/dev/null || echo idle); IP=$(hostname -I | awk "{print \$1}"); CAP=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); xmessage -center -timeout 5 -buttons "" "Host: $(hostname) | Fleet: $VER | OTA: $OTA | IP: ${IP:-offline} | Bat: ${CAP:-?}%"'</command></action></keybind>
 
     <!-- Secret 3-State Policy Override Cycle (Ctrl + Alt + Shift + L) -->
     <keybind key="C-A-S-l"><action name="Execute"><command>bash -c 'STATE=$(sudo /usr/local/bin/toggle-local-lockdown.sh cycle); xmessage -center -timeout 3 -buttons "" "Fleet Policy: $STATE"'</command></action></keybind>
@@ -664,7 +689,7 @@ preclone_scrub() {
   rm -rf /home/student/.cache/* 2>/dev/null || true
   rm -rf /home/student/Downloads/* 2>/dev/null || true
   rm -f /home/student/.config/google-chrome/Singleton* 2>/dev/null || true
-  rm -f /run/fleet-policy-override /run/fleet-ota-staged 2>/dev/null || true
+  rm -f /run/fleet-policy-override /run/fleet-ota-staged /run/fleet-ota-state 2>/dev/null || true
 
   if [ -f "/etc/overlayroot.conf" ]; then
     sed -i 's/^[[:space:]]*overlayroot=.*/overlayroot=""/' /etc/overlayroot.conf
@@ -819,6 +844,7 @@ SCRIPT_URL = f"{BASE_URL}/ft.sh"
 OVERRIDE_FILE = "/run/fleet-policy-override"
 VERSION_FILE = "/etc/fleet-version"
 STAGED_FILE = "/run/fleet-ota-staged"
+STATE_FILE = "/run/fleet-ota-state"
 BOOT_TIME = time.time()
 
 CHROME_PATHS = [
@@ -881,6 +907,13 @@ def read_file_str(path, default=""):
     except Exception:
         return default
 
+def write_file_str(path, text):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.strip() + "\n")
+    except Exception:
+        pass
+
 def build_chrome_policy(cfg):
     blocked = set()
     for key, domains in CATEGORIES.items():
@@ -925,7 +958,7 @@ def write_policy_files(policy_dict):
 
 def fetch_remote_config():
     url = f"{POLICY_URL}?t={int(time.time())}"
-    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.0"})
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.1"})
     with urllib.request.urlopen(req, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         if isinstance(data, dict):
@@ -935,27 +968,41 @@ def fetch_remote_config():
 def check_ota_and_power(cfg):
     shutdown_after = cfg.get("shutdown_after", 0)
     if isinstance(shutdown_after, (int, float)) and shutdown_after > BOOT_TIME:
-        if (time.time() - shutdown_after) < 300:
+        age = time.time() - shutdown_after
+        if age < 300:
+            write_file_str(STATE_FILE, f"SHUTDOWN IN PROGRESS ({int(300 - age)}s window)")
             subprocess.run(["/bin/systemctl", "poweroff"], check=False)
             return
 
     target_ver = str(cfg.get("target_version", "")).strip()
     expected_sha = str(cfg.get("script_sha256", "")).strip().lower()
-    if not target_ver or len(expected_sha) != 64:
-        return
-
     current_ver = read_file_str(VERSION_FILE, "")
     staged_ver = read_file_str(STAGED_FILE, "")
-    if target_ver in (current_ver, staged_ver):
+
+    if not target_ver or len(expected_sha) != 64:
+        if staged_ver and staged_ver != current_ver:
+            write_file_str(STATE_FILE, f"UPDATE PENDING REBOOT ({staged_ver})")
+        else:
+            write_file_str(STATE_FILE, "idle")
         return
 
+    if target_ver == current_ver:
+        write_file_str(STATE_FILE, "up to date")
+        return
+
+    if target_ver == staged_ver:
+        write_file_str(STATE_FILE, f"UPDATE PENDING REBOOT ({target_ver})")
+        return
+
+    write_file_str(STATE_FILE, f"DOWNLOADING ({target_ver})...")
     url = f"{SCRIPT_URL}?t={int(time.time())}"
-    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.0"})
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "FleetPolicySync/2.1"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         script_bytes = resp.read()
 
     actual_sha = hashlib.sha256(script_bytes).hexdigest().lower()
     if actual_sha != expected_sha:
+        write_file_str(STATE_FILE, f"SHA MISMATCH ({target_ver})")
         return
 
     tmp_script = "/tmp/ft-ota.sh"
@@ -963,10 +1010,13 @@ def check_ota_and_power(cfg):
         f.write(script_bytes)
     os.chmod(tmp_script, 0o755)
 
+    write_file_str(STATE_FILE, f"UPDATE IN PROGRESS ({target_ver})...")
     res = subprocess.run(["/bin/bash", tmp_script, "--headless-update"], check=False)
     if res.returncode == 0:
-        with open(STAGED_FILE, "w", encoding="utf-8") as f:
-            f.write(target_ver + "\n")
+        write_file_str(STAGED_FILE, target_ver)
+        write_file_str(STATE_FILE, f"UPDATE PENDING REBOOT ({target_ver})")
+    else:
+        write_file_str(STATE_FILE, f"UPDATE FAILED ({target_ver}, rc={res.returncode})")
 
 def sync_once():
     mode = ""
@@ -1098,7 +1148,7 @@ EOF
 
     <keybind key="C-F6"><action name="Execute"><command>bash -c '\''CAP=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); STAT=$(cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -n1); xmessage -center -timeout 4 -buttons "" "Battery: ${CAP:-?}% (${STAT:-Unknown})"'\''</command></action></keybind>
 
-    <keybind key="C-A-S-v"><action name="Execute"><command>bash -c '\''VER=$(cat /etc/fleet-version 2>/dev/null || echo unknown); STAGED=$(cat /run/fleet-ota-staged 2>/dev/null || echo none); IP=$(hostname -I | awk "{print \$1}"); CAP=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); xmessage -center -timeout 5 -buttons "" "Host: $(hostname) | Fleet: $VER (Staged: $STAGED) | IP: ${IP:-offline} | Bat: ${CAP:-?}%"'\''</command></action></keybind>
+    <keybind key="C-A-S-v"><action name="Execute"><command>bash -c '\''VER=$(cat /etc/fleet-version 2>/dev/null || echo unknown); OTA=$(cat /run/fleet-ota-state 2>/dev/null || echo idle); IP=$(hostname -I | awk "{print \$1}"); CAP=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); xmessage -center -timeout 5 -buttons "" "Host: $(hostname) | Fleet: $VER | OTA: $OTA | IP: ${IP:-offline} | Bat: ${CAP:-?}%"'\''</command></action></keybind>
 
     <keybind key="C-A-S-l"><action name="Execute"><command>bash -c '\''STATE=$(sudo /usr/local/bin/toggle-local-lockdown.sh cycle); xmessage -center -timeout 3 -buttons "" "Fleet Policy: $STATE"'\''</command></action></keybind>
     <keybind key="C-A-S-u"><action name="Execute"><command>bash -c '\''STATE=$(sudo /usr/local/bin/toggle-local-lockdown.sh unlock); xmessage -center -timeout 3 -buttons "" "Fleet Policy: $STATE"'\''</command></action></keybind>
