@@ -7,7 +7,10 @@
   "extra_blocked_domains": [
     "youtubekids.com",
     "youtube-nocookie.com",
-    "chess.com"
+    "chess.com",
+    "slope2game.io",
+    "slope2-game.com",
+    "slope2.online"
   ],
   "target_version": "v2.1",
   "script_sha256": "57051f48b379ca476c87e08d5b29377971e4dff64d03ae964b6d9abce86e60b3",
