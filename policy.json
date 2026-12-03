@@ -6,7 +6,8 @@
   "block_social": true,
   "extra_blocked_domains": [
     "youtubekids.com",
-    "youtube-nocookie.com"
+    "youtube-nocookie.com",
+    "chess.com"
   ],
   "target_version": "v2.1",
   "script_sha256": "57051f48b379ca476c87e08d5b29377971e4dff64d03ae964b6d9abce86e60b3",
