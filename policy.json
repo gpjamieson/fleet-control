@@ -1,5 +1,5 @@
 {
-  "block_youtube": true,
+  "block_youtube": false,
   "block_ai": false,
   "block_search": false,
   "block_games": true,
